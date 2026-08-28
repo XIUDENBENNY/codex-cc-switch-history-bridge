@@ -1,0 +1,308 @@
+param(
+    [ValidateSet(
+        'Status', 'Audit', 'Plan', 'Repair', 'ProviderPlan', 'ProviderSync',
+        'ProjectPlan', 'ProjectRestore', 'HistoryPlan', 'HistoryRecover',
+        'FullPlan', 'FullRepair', 'Backup', 'SelfTest',
+        'SwitchSyncStatus', 'SwitchSyncInstall', 'SwitchSyncEnable', 'SwitchSyncDisable',
+        'Start', 'Stop', 'Once', 'Enable', 'Disable', 'Uninstall'
+    )]
+    [string]$Action = 'Status',
+    [switch]$RemoveGeneratedData
+)
+
+$ErrorActionPreference = 'Stop'
+$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$CodexRoot = Join-Path $env:USERPROFILE '.codex'
+$ScriptPath = Join-Path $ProjectRoot 'provider_catalog_sync.py'
+$HistoryRecoveryPath = Join-Path $ProjectRoot 'codex_history_recovery.py'
+$ProviderSwitchBridgePath = Join-Path $ProjectRoot 'codex_provider_switch_bridge.py'
+$ProviderSwitchTaskName = 'Codex Provider Switch Bridge'
+$PreferredPython = Join-Path $env:USERPROFILE 'AppData\Local\Programs\Python\Python313\python.exe'
+$StartupPath = [Environment]::GetFolderPath('Startup')
+$ShortcutPath = Join-Path $StartupPath 'Codex Provider Catalog Sync.lnk'
+$BridgeShortcutPath = Join-Path $StartupPath 'CC Switch Codex History Bridge.lnk'
+$BackupPath = Join-Path $CodexRoot 'backups_state\history-recovery'
+$LegacyBackupPath = Join-Path $CodexRoot 'backups_state\provider-catalog-sync'
+$AutoSyncLogPath = Join-Path $CodexRoot 'log\provider_sync_safe.log'
+
+function Get-PythonPath {
+    if (Test-Path -LiteralPath $PreferredPython) {
+        return $PreferredPython
+    }
+    $Command = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($null -eq $Command) {
+        throw 'Python 3 was not found.'
+    }
+    return $Command.Source
+}
+
+function Get-PythonwPath {
+    $PythonPath = Get-PythonPath
+    $Candidate = Join-Path (Split-Path -Parent $PythonPath) 'pythonw.exe'
+    if (Test-Path -LiteralPath $Candidate) {
+        return $Candidate
+    }
+    return $PythonPath
+}
+
+function Get-LegacyProcesses {
+    try {
+        @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            $_.Name -in @('python.exe', 'pythonw.exe') -and
+            $_.CommandLine -and
+            $_.CommandLine.IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+    } catch {
+        @()
+    }
+}
+
+function Stop-LegacyProcesses {
+    $Processes = @(Get-LegacyProcesses)
+    foreach ($Process in $Processes) {
+        Stop-Process -Id $Process.ProcessId -Force
+    }
+    return $Processes.Count
+}
+
+function Get-ProviderSwitchBridgeProcesses {
+    try {
+        @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            $_.Name -in @('python.exe', 'pythonw.exe') -and
+            $_.CommandLine -and
+            $_.CommandLine.IndexOf($ProviderSwitchBridgePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+    } catch {
+        @()
+    }
+}
+
+function Stop-ProviderSwitchBridgeProcesses {
+    $Processes = @(Get-ProviderSwitchBridgeProcesses)
+    foreach ($Process in $Processes) {
+        Stop-Process -Id $Process.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    return $Processes.Count
+}
+
+function Enable-ProviderSwitchBridge([switch]$NoStart) {
+    if (-not (Test-Path -LiteralPath $ProviderSwitchBridgePath)) {
+        throw "Provider switch bridge not found: $ProviderSwitchBridgePath"
+    }
+    $PythonwPath = Get-PythonwPath
+    Stop-ProviderSwitchBridgeProcesses | Out-Null
+    $Arguments = '"{0}" --watch --provider-mode assist --launch-target official --poll-seconds 0.25 --stable-seconds 0.5' -f $ProviderSwitchBridgePath
+    $Shell = New-Object -ComObject WScript.Shell
+    $Shortcut = $Shell.CreateShortcut($BridgeShortcutPath)
+    $Shortcut.TargetPath = $PythonwPath
+    $Shortcut.Arguments = $Arguments
+    $Shortcut.WorkingDirectory = Split-Path -Parent $ProviderSwitchBridgePath
+    $Shortcut.Description = 'CC Switch Codex history bridge'
+    $Shortcut.Save()
+    if ($NoStart) {
+        Write-Output "CC Switch provider bridge installed for next logon: $BridgeShortcutPath"
+    } else {
+        Start-Process -FilePath $PythonwPath -ArgumentList $Arguments `
+            -WorkingDirectory (Split-Path -Parent $ProviderSwitchBridgePath) -WindowStyle Hidden
+        Start-Sleep -Milliseconds 800
+        $Processes = @(Get-ProviderSwitchBridgeProcesses)
+        Write-Output "CC Switch provider bridge enabled. Hidden watcher PIDs: $($Processes.ProcessId -join ',')"
+    }
+}
+
+function Disable-ProviderSwitchBridge {
+    Stop-ScheduledTask -TaskName $ProviderSwitchTaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $ProviderSwitchTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $BridgeShortcutPath) {
+        Remove-Item -LiteralPath $BridgeShortcutPath -Force
+    }
+    $Stopped = Stop-ProviderSwitchBridgeProcesses
+    Write-Output "Provider switch sync disabled. Stopped watcher processes: $Stopped"
+}
+
+function Show-ProviderSwitchBridgeStatus {
+    $Task = Get-ScheduledTask -TaskName $ProviderSwitchTaskName -ErrorAction SilentlyContinue
+    $TaskInfo = if ($null -ne $Task) {
+        Get-ScheduledTaskInfo -TaskName $ProviderSwitchTaskName -ErrorAction SilentlyContinue
+    } else {
+        $null
+    }
+    $Processes = @(Get-ProviderSwitchBridgeProcesses)
+    [pscustomobject]@{
+        Installed = Test-Path -LiteralPath $ProviderSwitchBridgePath
+        TaskRegistered = $null -ne $Task
+        StartupShortcut = Test-Path -LiteralPath $BridgeShortcutPath
+        TaskState = if ($null -ne $Task) { $Task.State } else { 'Missing' }
+        LastTaskResult = if ($null -ne $TaskInfo) { $TaskInfo.LastTaskResult } else { $null }
+        WatcherRunning = $Processes.Count -gt 0
+        ProcessIds = ($Processes.ProcessId -join ',')
+        RunLevel = if ($null -ne $Task) { $Task.Principal.RunLevel } else { 'Missing' }
+        Log = Join-Path $CodexRoot 'log\provider_switch_bridge.log'
+    }
+    & (Get-PythonPath) $ProviderSwitchBridgePath --once
+}
+
+function Start-SafeWatcher {
+    $Processes = @(Get-LegacyProcesses)
+    if ($Processes.Count -gt 0) {
+        Write-Output "Safe auto-sync is already running. Process IDs: $($Processes.ProcessId -join ',')"
+        return
+    }
+    $PythonwPath = Get-PythonwPath
+    $Arguments = '"{0}" --auto-sync' -f $ScriptPath
+    Start-Process -FilePath $PythonwPath -ArgumentList $Arguments `
+        -WorkingDirectory (Split-Path -Parent $ScriptPath) -WindowStyle Hidden
+    Write-Output 'Safe auto-sync started. It will only write after all related apps have stayed closed.'
+}
+
+function Enable-SafeStartup {
+    $PythonwPath = Get-PythonwPath
+    $Shell = New-Object -ComObject WScript.Shell
+    $Shortcut = $Shell.CreateShortcut($ShortcutPath)
+    $Shortcut.TargetPath = $PythonwPath
+    $Shortcut.Arguments = '"{0}" --auto-sync' -f $ScriptPath
+    $Shortcut.WorkingDirectory = Split-Path -Parent $ScriptPath
+    $Shortcut.Description = 'Safe deferred Codex++ provider and project synchronization'
+    $Shortcut.Save()
+    Start-SafeWatcher
+    Write-Output "Safe auto-sync enabled at startup: $ShortcutPath"
+}
+
+function Invoke-RecoveryTool([string[]]$Arguments) {
+    if (-not (Test-Path -LiteralPath $ScriptPath)) {
+        throw "Recovery script not found: $ScriptPath"
+    }
+    $PythonPath = Get-PythonPath
+    & $PythonPath $ScriptPath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Recovery tool exited with code $LASTEXITCODE"
+    }
+}
+
+function Invoke-HistoryRecovery([string[]]$Arguments) {
+    if (-not (Test-Path -LiteralPath $HistoryRecoveryPath)) {
+        throw "History recovery script not found: $HistoryRecoveryPath"
+    }
+    $PythonPath = Get-PythonPath
+    & $PythonPath $HistoryRecoveryPath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "History recovery tool exited with code $LASTEXITCODE"
+    }
+}
+
+function Disable-LegacyStartup {
+    $Stopped = Stop-LegacyProcesses
+    if (Test-Path -LiteralPath $ShortcutPath) {
+        Remove-Item -LiteralPath $ShortcutPath -Force
+    }
+    Write-Output "Safe/legacy auto-sync disabled. Stopped processes: $Stopped"
+}
+
+function Assert-SafeGeneratedPath([string]$Path) {
+    $ResolvedRoot = [IO.Path]::GetFullPath($CodexRoot).TrimEnd('\') + '\'
+    $ResolvedPath = [IO.Path]::GetFullPath($Path)
+    if (-not $ResolvedPath.StartsWith($ResolvedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove path outside CODEX_HOME: $ResolvedPath"
+    }
+}
+
+switch ($Action) {
+    'Status' {
+        $Processes = @(Get-LegacyProcesses)
+        [pscustomobject]@{
+            ToolVersion = (& (Get-PythonPath) $ScriptPath --version 2>&1 | Out-String).Trim()
+            ScriptInstalled = Test-Path -LiteralPath $ScriptPath
+            LegacyStartupShortcut = Test-Path -LiteralPath $ShortcutPath
+            LegacyWatcherRunning = $Processes.Count -gt 0
+            SafeAutoSyncEnabled = Test-Path -LiteralPath $ShortcutPath
+            SafeAutoSyncLog = $AutoSyncLogPath
+            ProcessIds = ($Processes.ProcessId -join ',')
+            RecoveryBackupPath = $BackupPath
+        }
+        Invoke-RecoveryTool @('--audit')
+    }
+    'Audit' {
+        Invoke-RecoveryTool @('--audit')
+    }
+    'Plan' {
+        Invoke-RecoveryTool @('--repair')
+    }
+    'Repair' {
+        Invoke-RecoveryTool @('--repair', '--apply')
+    }
+    'ProviderPlan' {
+        Invoke-RecoveryTool @('--provider-sync')
+    }
+    'ProviderSync' {
+        Invoke-RecoveryTool @('--provider-sync', '--apply')
+    }
+    'ProjectPlan' {
+        Invoke-RecoveryTool @('--restore-projects')
+    }
+    'ProjectRestore' {
+        Invoke-RecoveryTool @('--restore-projects', '--apply')
+    }
+    'HistoryPlan' {
+        Invoke-HistoryRecovery @()
+    }
+    'HistoryRecover' {
+        Invoke-HistoryRecovery @('--apply')
+    }
+    'FullPlan' {
+        Invoke-HistoryRecovery @()
+    }
+    'FullRepair' {
+        Invoke-HistoryRecovery @('--apply')
+    }
+    'Backup' {
+        Invoke-RecoveryTool @('--backup')
+    }
+    'SelfTest' {
+        Invoke-RecoveryTool @('--self-test')
+        Invoke-HistoryRecovery @('--self-test')
+        & (Get-PythonPath) -m py_compile $ProviderSwitchBridgePath
+        & (Get-PythonPath) $ProviderSwitchBridgePath --self-test
+        & (Get-PythonPath) $ProviderSwitchBridgePath --once
+    }
+    'SwitchSyncStatus' {
+        Show-ProviderSwitchBridgeStatus
+    }
+    'SwitchSyncInstall' {
+        Enable-ProviderSwitchBridge -NoStart
+    }
+    'SwitchSyncEnable' {
+        Enable-ProviderSwitchBridge
+    }
+    'SwitchSyncDisable' {
+        Disable-ProviderSwitchBridge
+    }
+    'Once' {
+        Write-Warning 'Once is retained for compatibility and now performs a dry-run repair plan only.'
+        Invoke-RecoveryTool @('--repair')
+    }
+    'Start' {
+        Start-SafeWatcher
+    }
+    'Enable' {
+        Enable-SafeStartup
+    }
+    'Stop' {
+        $Stopped = Stop-LegacyProcesses
+        Write-Output "Stopped legacy watcher processes: $Stopped. Startup shortcut was not changed."
+    }
+    'Disable' {
+        Disable-LegacyStartup
+    }
+    'Uninstall' {
+        Disable-LegacyStartup
+        if ($RemoveGeneratedData) {
+            foreach ($Path in @($BackupPath, $LegacyBackupPath)) {
+                Assert-SafeGeneratedPath $Path
+                if (Test-Path -LiteralPath $Path) {
+                    Remove-Item -LiteralPath $Path -Recurse -Force
+                }
+            }
+        }
+        Write-Output 'Uninstalled startup integration. Source files were retained.'
+    }
+}
